@@ -197,6 +197,25 @@ class CallScreen extends StatelessWidget {
                   color: cs.onSurfaceVariant,
                 ),
               ),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  ctrl.callAudioStats != null
+                      ? 'ICE: ${ctrl.callAudioStats!.iceState} · TX ${(ctrl.callAudioStats!.bytesSent / 1024).toStringAsFixed(1)} KB · RX ${(ctrl.callAudioStats!.bytesReceived / 1024).toStringAsFixed(1)} KB'
+                      : 'ICE: ${ctrl.iceConnectionLabel}',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontFamily: 'monospace',
+                    color: ctrl.iceConnectionLabel == 'connected'
+                        ? Colors.green
+                        : cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
             ],
           ),
           Column(

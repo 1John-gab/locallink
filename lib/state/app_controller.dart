@@ -88,6 +88,8 @@ class AppController extends ChangeNotifier {
   bool isLocalMuted = false;
   bool isPeerMuted = false;
   AudioOutputMode audioOutput = AudioOutputMode.speaker;
+  CallAudioStats? callAudioStats;
+  String iceConnectionLabel = 'connecting';
   Timer? _callDurationTimer;
   Timer? _ringTimeoutTimer;
 
@@ -192,6 +194,25 @@ class AppController extends ChangeNotifier {
           notifyListeners();
         }
       }
+    };
+
+    _rtc.onIceConnectionStateChanged = (iceState) {
+      iceConnectionLabel = switch (iceState) {
+        RTCIceConnectionState.RTCIceConnectionStateConnected ||
+        RTCIceConnectionState.RTCIceConnectionStateCompleted =>
+          'connected',
+        RTCIceConnectionState.RTCIceConnectionStateChecking => 'checking',
+        RTCIceConnectionState.RTCIceConnectionStateFailed => 'failed',
+        RTCIceConnectionState.RTCIceConnectionStateDisconnected => 'disconnected',
+        _ => 'connecting',
+      };
+      notifyListeners();
+    };
+
+    _rtc.onStatsUpdated = (stats) {
+      callAudioStats = stats;
+      iceConnectionLabel = stats.iceState;
+      notifyListeners();
     };
   }
 
@@ -772,10 +793,14 @@ class AppController extends ChangeNotifier {
     activeCallPeerName = peer.name;
     callPhase = CallPhase.outgoingRinging;
     callDurationSeconds = 0;
+    callAudioStats = null;
+    iceConnectionLabel = 'connecting';
     isLocalMuted = false;
     isPeerMuted = false;
     currentTabIndex = 2;
     notifyListeners();
+
+    await _rtc.prepareAudioForCall(output: audioOutput);
 
     _sendPacket(
       type: PacketType.callInvite,
@@ -806,8 +831,12 @@ class AppController extends ChangeNotifier {
     }
 
     callPhase = CallPhase.connecting;
+    callAudioStats = null;
+    iceConnectionLabel = 'connecting';
     currentTabIndex = 2;
     notifyListeners();
+
+    await _rtc.prepareAudioForCall(output: audioOutput);
 
     _sendPacket(
       type: PacketType.callAccept,
@@ -836,14 +865,16 @@ class AppController extends ChangeNotifier {
     activeCallPeerId = null;
     activeCallPeerName = null;
     callDurationSeconds = 0;
+    callAudioStats = null;
+    iceConnectionLabel = 'connecting';
     isLocalMuted = false;
     isPeerMuted = false;
     notifyListeners();
   }
 
-  void toggleMute() {
+  Future<void> toggleMute() async {
     isLocalMuted = !isLocalMuted;
-    _rtc.setMuted(isLocalMuted);
+    await _rtc.setMuted(isLocalMuted);
     if (activeCallPeerId != null) {
       _sendPacket(
         type: PacketType.callMute,

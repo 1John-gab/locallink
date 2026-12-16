@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../models/gps_point.dart';
-import '../services/webrtc_call_service.dart';
+import '../services/voice_call_service.dart';
 import '../state/app_controller.dart';
 
 class CallScreen extends StatelessWidget {
@@ -51,13 +51,21 @@ class CallScreen extends StatelessWidget {
               const SizedBox(height: 6),
               Text(
                 ctrl.isOnlineLink
-                    ? 'Ready for live full-duplex call · Offline WebRTC'
+                    ? 'Ready for live full-duplex call · Direct LAN Voice'
                     : 'Connect both phones on a hotspot first',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: cs.onSurfaceVariant,
                 ),
               ),
+              if (ctrl.callErrorText != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  ctrl.callErrorText!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(color: cs.error),
+                ),
+              ],
               const SizedBox(height: 24),
               FilledButton.icon(
                 style: FilledButton.styleFrom(
@@ -74,7 +82,7 @@ class CallScreen extends StatelessWidget {
               ),
               const SizedBox(height: 16),
               Text(
-                'Uses local LAN audio with hardware Echo Cancellation & Noise Suppression (0 KB mobile data).',
+                'Streams live 16 kHz voice directly over your hotspot link with hardware echo cancellation (0 KB mobile data).',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: cs.onSurfaceVariant,
@@ -125,7 +133,8 @@ class CallScreen extends StatelessWidget {
               style: FilledButton.styleFrom(
                 backgroundColor: cs.error,
                 foregroundColor: cs.onError,
-                padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 28, vertical: 14),
               ),
               onPressed: () => ctrl.endCall(),
               icon: const Icon(Icons.call_end),
@@ -136,6 +145,12 @@ class CallScreen extends StatelessWidget {
       );
     }
 
+    final stats = ctrl.voiceStats;
+    final micLevel = ctrl.isLocalMuted ? 0.0 : (stats?.micLevel ?? 0.0);
+    final peerLevel = ctrl.isPeerMuted ? 0.0 : (stats?.peerLevel ?? 0.0);
+    final txKb = ((stats?.bytesSent ?? 0) / 1024).toStringAsFixed(1);
+    final rxKb = ((stats?.bytesReceived ?? 0) / 1024).toStringAsFixed(1);
+
     // Connecting / Active Call UI
     return Padding(
       padding: const EdgeInsets.all(20),
@@ -145,9 +160,9 @@ class CallScreen extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Chip(
-                avatar: const Icon(Icons.shield_outlined, size: 16, color: Colors.green),
-                label: const Text('LAN WebRTC · AEC ON'),
+              const Chip(
+                avatar: Icon(Icons.graphic_eq, size: 16, color: Colors.green),
+                label: Text('LAN Voice · Direct'),
                 visualDensity: VisualDensity.compact,
               ),
               OutlinedButton.icon(
@@ -160,7 +175,7 @@ class CallScreen extends StatelessWidget {
           Column(
             children: [
               CircleAvatar(
-                radius: 48,
+                radius: 46,
                 backgroundColor: Colors.green.withValues(alpha: 0.16),
                 child: Text(
                   (ctrl.activeCallPeerName ?? 'P')[0].toUpperCase(),
@@ -170,17 +185,17 @@ class CallScreen extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(height: 14),
+              const SizedBox(height: 12),
               Text(
                 ctrl.activeCallPeerName ?? 'Peer',
                 style: theme.textTheme.headlineSmall?.copyWith(
                   fontWeight: FontWeight.bold,
                 ),
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 4),
               Text(
                 ctrl.callPhase == CallPhase.connecting
-                    ? 'Connecting audio...'
+                    ? 'Starting audio...'
                     : _formatDuration(ctrl.callDurationSeconds),
                 style: theme.textTheme.titleMedium?.copyWith(
                   fontFamily: 'monospace',
@@ -197,20 +212,40 @@ class CallScreen extends StatelessWidget {
                   color: cs.onSurfaceVariant,
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 14),
+
+              // Live Mic & Peer Speaker Level Meters
+              SizedBox(
+                width: 240,
+                child: Column(
+                  children: [
+                    _AudioLevelMeter(
+                      label: 'You (Mic)',
+                      level: micLevel,
+                      color: ctrl.isLocalMuted ? cs.error : cs.primary,
+                    ),
+                    const SizedBox(height: 8),
+                    _AudioLevelMeter(
+                      label: 'Peer (In)',
+                      level: peerLevel,
+                      color: Colors.green,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
                   color: cs.surfaceContainerHighest,
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Text(
-                  ctrl.callAudioStats != null
-                      ? 'ICE: ${ctrl.callAudioStats!.iceState} · TX ${(ctrl.callAudioStats!.bytesSent / 1024).toStringAsFixed(1)} KB · RX ${(ctrl.callAudioStats!.bytesReceived / 1024).toStringAsFixed(1)} KB'
-                      : 'ICE: ${ctrl.iceConnectionLabel}',
+                  'Direct LAN · TX $txKb KB · RX $rxKb KB',
                   style: theme.textTheme.labelSmall?.copyWith(
                     fontFamily: 'monospace',
-                    color: ctrl.iceConnectionLabel == 'connected'
+                    color: (stats != null && stats.bytesReceived > 0)
                         ? Colors.green
                         : cs.onSurfaceVariant,
                   ),
@@ -270,6 +305,47 @@ class CallScreen extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _AudioLevelMeter extends StatelessWidget {
+  final String label;
+  final double level;
+  final Color color;
+
+  const _AudioLevelMeter({
+    required this.label,
+    required this.level,
+    required this.color,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        SizedBox(
+          width: 68,
+          child: Text(
+            label,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+          ),
+        ),
+        Expanded(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              value: level.clamp(0.0, 1.0),
+              minHeight: 7,
+              backgroundColor: cs.surfaceContainerHighest,
+              valueColor: AlwaysStoppedAnimation<Color>(color),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

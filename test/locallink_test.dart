@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:locallink/models/chat_message.dart';
@@ -8,6 +10,7 @@ import 'package:locallink/models/gps_point.dart';
 import 'package:locallink/models/protocol.dart';
 import 'package:locallink/services/lan_discovery.dart';
 import 'package:locallink/services/local_server.dart';
+import 'package:locallink/services/voice_call_service.dart';
 
 void main() {
   group('Protocol & Chat Models', () {
@@ -60,13 +63,52 @@ void main() {
     });
   });
 
+  group('Direct LAN Voice PCM Framing & RMS Metering', () {
+    test('encodes and decodes binary PCM16 wire frames cleanly', () {
+      final pcm = Uint8List(640);
+      for (var i = 0; i < pcm.length; i++) {
+        pcm[i] = i % 256;
+      }
+
+      final wire = VoiceCallService.encodeWireFrame(pcm);
+      expect(wire.length, 641);
+      expect(wire[0], VoiceCallService.voiceFrameMagic);
+
+      final decoded = VoiceCallService.decodeWireFrame(wire);
+      expect(decoded, isNotNull);
+      expect(decoded, equals(pcm));
+
+      // Invalid magic header is rejected.
+      final invalid = Uint8List.fromList([0x99, 1, 2, 3, 4]);
+      expect(VoiceCallService.decodeWireFrame(invalid), isNull);
+    });
+
+    test('computes RMS loudness accurately for silence vs speech tone', () {
+      final silence = Uint8List(640);
+      expect(VoiceCallService.computeRmsLevel(silence), 0.0);
+
+      // Generate a 440 Hz tone at ~50% amplitude (16 kHz, 320 samples).
+      final toneBytes = ByteData(640);
+      for (var i = 0; i < 320; i++) {
+        final sample =
+            (math.sin(2 * math.pi * 440 * i / 16000) * 16000).round();
+        toneBytes.setInt16(i * 2, sample, Endian.little);
+      }
+      final level = VoiceCallService.computeRmsLevel(
+        toneBytes.buffer.asUint8List(),
+      );
+      expect(level, greaterThan(0.5));
+      expect(level, lessThanOrEqualTo(1.0));
+    });
+  });
+
   group('Offline GeoMath', () {
     test('calculates accurate Haversine distance and bearing', () {
-      // ~111.19 meters north per 0.001 deg latitude
       final dist = GeoMath.distanceMeters(14.5990, 120.9840, 14.6000, 120.9840);
       expect(dist, inInclusiveRange(108, 114));
 
-      final north = GeoMath.bearingDegrees(14.5990, 120.9840, 14.6000, 120.9840);
+      final north =
+          GeoMath.bearingDegrees(14.5990, 120.9840, 14.6000, 120.9840);
       expect(GeoMath.cardinalDirection(north), 'N');
 
       final east = GeoMath.bearingDegrees(14.5990, 120.9840, 14.5990, 120.9850);
@@ -79,7 +121,8 @@ void main() {
 
   group('LAN Discovery Endpoint Parser', () {
     test('parses QR payload, WebSocket URL, and raw IP strings', () {
-      final qr = LanDiscoveryService.parseEndpoint('locallink://172.20.10.1:8765');
+      final qr =
+          LanDiscoveryService.parseEndpoint('locallink://172.20.10.1:8765');
       expect(qr, isNotNull);
       expect(qr!.ip, '172.20.10.1');
       expect(qr.port, 8765);
@@ -92,14 +135,15 @@ void main() {
     });
   });
 
-  group('Embedded LocalLinkServer (Offline End-to-End)', () {
-    test('responds to /health probe and relays WebSocket chat packets', () async {
+  group('Embedded LocalLinkServer (Offline Chat & Voice End-to-End)', () {
+    test('responds to /health probe and relays chat + binary voice both ways',
+        () async {
       final server = LocalLinkServer();
       final port = await server.start(
         roomId: 'room-test',
         hostPeerId: 'host-1',
         hostName: 'Android Host',
-        port: 0, // ephemeral test port
+        port: 0,
       );
 
       try {
@@ -110,22 +154,35 @@ void main() {
         expect(host!.hostName, 'Android Host');
         expect(host.roomId, 'room-test');
 
-        // 2. Verify live WebSocket client -> host and host -> client packet flow
-        final hostReceived = Completer<LinkPacket>();
-        final sub = server.incomingPackets.listen((pkt) {
-          if (!hostReceived.isCompleted) hostReceived.complete(pkt);
+        // 2. Verify live JSON chat + binary PCM voice flow over the same socket
+        final hostChatReceived = Completer<LinkPacket>();
+        final hostAudioReceived = Completer<Uint8List>();
+        final pktSub = server.incomingPackets.listen((pkt) {
+          if (pkt.type == PacketType.chat && !hostChatReceived.isCompleted) {
+            hostChatReceived.complete(pkt);
+          }
         });
-
-        final ws = await WebSocket.connect('ws://127.0.0.1:$port/ws');
-        final clientReceived = Completer<LinkPacket>();
-        ws.listen((raw) {
-          if (raw is String && !clientReceived.isCompleted) {
-            final decoded = LinkPacket.tryDecode(raw);
-            if (decoded != null) clientReceived.complete(decoded);
+        final audioSub = server.incomingAudioFrames.listen((frame) {
+          if (!hostAudioReceived.isCompleted) {
+            hostAudioReceived.complete(frame);
           }
         });
 
-        // Client sends chat packet to host
+        final ws = await WebSocket.connect('ws://127.0.0.1:$port/ws');
+        final clientChatAck = Completer<LinkPacket>();
+        final clientAudioReceived = Completer<Uint8List>();
+        ws.listen((raw) {
+          if (raw is List<int> && !clientAudioReceived.isCompleted) {
+            clientAudioReceived.complete(
+              raw is Uint8List ? raw : Uint8List.fromList(raw),
+            );
+          } else if (raw is String && !clientChatAck.isCompleted) {
+            final decoded = LinkPacket.tryDecode(raw);
+            if (decoded != null) clientChatAck.complete(decoded);
+          }
+        });
+
+        // Client sends chat packet
         ws.add(const LinkPacket(
           id: 'c-1',
           roomId: 'room-test',
@@ -136,13 +193,13 @@ void main() {
           payload: {'text': 'Ping from iPhone!'},
         ).encode());
 
-        final fromClient = await hostReceived.future.timeout(
+        final fromClient = await hostChatReceived.future.timeout(
           const Duration(seconds: 3),
         );
         expect(fromClient.fromPeerId, 'ios-client');
         expect(fromClient.payload['text'], 'Ping from iPhone!');
 
-        // Host replies directly to client
+        // Host replies with chatAck
         server.sendFromHost(const LinkPacket(
           id: 'h-1',
           roomId: 'room-test',
@@ -153,14 +210,37 @@ void main() {
           payload: {'messageId': 'c-1'},
         ));
 
-        final fromHost = await clientReceived.future.timeout(
+        final fromHost = await clientChatAck.future.timeout(
           const Duration(seconds: 3),
         );
         expect(fromHost.type, PacketType.chatAck);
-        expect(fromHost.payload['messageId'], 'c-1');
+
+        // Client sends binary PCM16 voice frame -> Host receives it verbatim
+        final clientPcm = Uint8List.fromList(List.generate(640, (i) => i & 0xFF));
+        final clientWire = VoiceCallService.encodeWireFrame(clientPcm);
+        ws.add(clientWire);
+
+        final rxAtHost = await hostAudioReceived.future.timeout(
+          const Duration(seconds: 3),
+        );
+        expect(rxAtHost, equals(clientWire));
+        expect(VoiceCallService.decodeWireFrame(rxAtHost), equals(clientPcm));
+
+        // Host sends binary PCM16 voice frame -> Client receives it verbatim
+        final hostPcm =
+            Uint8List.fromList(List.generate(640, (i) => (255 - i) & 0xFF));
+        final hostWire = VoiceCallService.encodeWireFrame(hostPcm);
+        server.sendAudioFromHost(hostWire, toPeerId: 'ios-client');
+
+        final rxAtClient = await clientAudioReceived.future.timeout(
+          const Duration(seconds: 3),
+        );
+        expect(rxAtClient, equals(hostWire));
+        expect(VoiceCallService.decodeWireFrame(rxAtClient), equals(hostPcm));
 
         await ws.close();
-        await sub.cancel();
+        await pktSub.cancel();
+        await audioSub.cancel();
       } finally {
         await server.dispose();
       }

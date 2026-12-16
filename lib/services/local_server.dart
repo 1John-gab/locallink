@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../models/protocol.dart';
 
 /// Embedded offline HTTP + WebSocket + UDP beacon server running directly
 /// inside the Host phone (zero laptop or internet required).
+/// Handles both JSON control/chat/GPS packets and low-latency binary PCM16 voice frames.
 class LocalLinkServer {
   static const int defaultPort = 8765;
   static const int discoveryUdpPort = 8766;
@@ -17,6 +19,8 @@ class LocalLinkServer {
   final Map<WebSocket, String?> _clientPeerIds = {};
   final StreamController<LinkPacket> _incomingController =
       StreamController<LinkPacket>.broadcast();
+  final StreamController<Uint8List> _incomingAudioController =
+      StreamController<Uint8List>.broadcast();
   final StreamController<String> _peerDisconnectedController =
       StreamController<String>.broadcast();
 
@@ -30,6 +34,7 @@ class LocalLinkServer {
   int get connectedClientCount => _clientPeerIds.length;
 
   Stream<LinkPacket> get incomingPackets => _incomingController.stream;
+  Stream<Uint8List> get incomingAudioFrames => _incomingAudioController.stream;
   Stream<String> get peerDisconnected => _peerDisconnectedController.stream;
 
   Future<int> start({
@@ -101,6 +106,14 @@ class LocalLinkServer {
 
     socket.listen(
       (dynamic raw) {
+        if (raw is List<int>) {
+          final bytes = raw is Uint8List ? raw : Uint8List.fromList(raw);
+          _relayBinaryToClients(bytes, excludeSocket: socket);
+          if (!_incomingAudioController.isClosed) {
+            _incomingAudioController.add(bytes);
+          }
+          return;
+        }
         if (raw is! String) return;
         final packet = LinkPacket.tryDecode(raw);
         if (packet == null) return;
@@ -138,12 +151,47 @@ class LocalLinkServer {
     }
   }
 
-  /// Sends a packet originating from the Host to connected client(s).
+  /// Sends a JSON packet originating from the Host to connected client(s).
   void sendFromHost(LinkPacket packet) {
     if (packet.toPeerId == 'all') {
       _relayToClients(packet);
     } else {
       _sendToPeerClient(packet.toPeerId, packet);
+    }
+  }
+
+  /// Sends a raw binary voice frame from the Host to connected client(s).
+  void sendAudioFromHost(Uint8List frame, {String? toPeerId}) {
+    if (toPeerId == null || toPeerId == 'all') {
+      _relayBinaryToClients(frame);
+      return;
+    }
+    for (final entry in _clientPeerIds.entries) {
+      if (entry.value == toPeerId && entry.key.readyState == WebSocket.open) {
+        try {
+          entry.key.add(frame);
+        } catch (_) {}
+        return;
+      }
+    }
+  }
+
+  void _relayBinaryToClients(Uint8List frame, {WebSocket? excludeSocket}) {
+    final stale = <WebSocket>[];
+    for (final socket in _clientPeerIds.keys) {
+      if (socket == excludeSocket) continue;
+      if (socket.readyState == WebSocket.open) {
+        try {
+          socket.add(frame);
+        } catch (_) {
+          stale.add(socket);
+        }
+      } else {
+        stale.add(socket);
+      }
+    }
+    for (final socket in stale) {
+      _handleClientClosed(socket);
     }
   }
 
@@ -235,6 +283,7 @@ class LocalLinkServer {
   Future<void> dispose() async {
     await stop();
     await _incomingController.close();
+    await _incomingAudioController.close();
     await _peerDisconnectedController.close();
   }
 }

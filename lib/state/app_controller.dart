@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
@@ -16,7 +15,7 @@ import '../services/chat_storage.dart';
 import '../services/gps_service.dart';
 import '../services/lan_discovery.dart';
 import '../services/local_server.dart';
-import '../services/webrtc_call_service.dart';
+import '../services/voice_call_service.dart';
 import '../services/wifi_binder.dart';
 
 enum ConnectionMode {
@@ -44,7 +43,7 @@ class AppController extends ChangeNotifier {
   final LocalLinkServer _server = LocalLinkServer();
   final LanDiscoveryService _discovery = LanDiscoveryService();
   final ChatStorageService _chatStorage = ChatStorageService();
-  final WebRtcCallService _rtc = WebRtcCallService();
+  final VoiceCallService _voice = VoiceCallService();
   final GpsTrackingService _gps = GpsTrackingService();
 
   // Identity
@@ -72,6 +71,7 @@ class AppController extends ChangeNotifier {
   WebSocketChannel? _clientChannel;
   StreamSubscription<dynamic>? _clientSub;
   StreamSubscription<LinkPacket>? _serverPacketSub;
+  StreamSubscription<Uint8List>? _serverAudioSub;
   StreamSubscription<String>? _serverDisconnectSub;
   Timer? _heartbeatTimer;
   Timer? _reconnectTimer;
@@ -88,8 +88,8 @@ class AppController extends ChangeNotifier {
   bool isLocalMuted = false;
   bool isPeerMuted = false;
   AudioOutputMode audioOutput = AudioOutputMode.speaker;
-  CallAudioStats? callAudioStats;
-  String iceConnectionLabel = 'connecting';
+  VoiceStreamStats? voiceStats;
+  String? callErrorText;
   Timer? _callDurationTimer;
   Timer? _ringTimeoutTimer;
 
@@ -160,58 +160,23 @@ class AppController extends ChangeNotifier {
       ..clear()
       ..addAll(saved);
 
-    _wireRtcCallbacks();
+    _wireVoiceCallbacks();
     _serverPacketSub = _server.incomingPackets.listen(_handleIncomingPacket);
+    _serverAudioSub = _server.incomingAudioFrames.listen(_handleIncomingAudio);
     _serverDisconnectSub = _server.peerDisconnected.listen(_handlePeerLeft);
 
     await refreshLocalIp();
     notifyListeners();
   }
 
-  void _wireRtcCallbacks() {
-    _rtc.onLocalIceCandidate = (icePayload) {
-      final target = activeCallPeerId;
-      if (target == null) return;
-      _sendPacket(
-        type: PacketType.webrtcIce,
-        toPeerId: target,
-        payload: icePayload,
-      );
+  void _wireVoiceCallbacks() {
+    _voice.onOutgoingAudioFrame = (Uint8List wireFrame) {
+      if (callPhase != CallPhase.active) return;
+      _sendAudioFrame(wireFrame);
     };
 
-    _rtc.onConnectionStateChanged = (rtcState) {
-      if (rtcState == RTCPeerConnectionState.RTCPeerConnectionStateConnected &&
-          callPhase == CallPhase.connecting) {
-        callPhase = CallPhase.active;
-        _startCallTimer();
-        notifyListeners();
-      } else if (rtcState ==
-              RTCPeerConnectionState.RTCPeerConnectionStateFailed ||
-          rtcState ==
-              RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
-        if (callPhase == CallPhase.active) {
-          statusNotice = 'Audio link weak — waiting for hotspot signal...';
-          notifyListeners();
-        }
-      }
-    };
-
-    _rtc.onIceConnectionStateChanged = (iceState) {
-      iceConnectionLabel = switch (iceState) {
-        RTCIceConnectionState.RTCIceConnectionStateConnected ||
-        RTCIceConnectionState.RTCIceConnectionStateCompleted =>
-          'connected',
-        RTCIceConnectionState.RTCIceConnectionStateChecking => 'checking',
-        RTCIceConnectionState.RTCIceConnectionStateFailed => 'failed',
-        RTCIceConnectionState.RTCIceConnectionStateDisconnected => 'disconnected',
-        _ => 'connecting',
-      };
-      notifyListeners();
-    };
-
-    _rtc.onStatsUpdated = (stats) {
-      callAudioStats = stats;
-      iceConnectionLabel = stats.iceState;
+    _voice.onStatsUpdated = (VoiceStreamStats stats) {
+      voiceStats = stats;
       notifyListeners();
     };
   }
@@ -266,7 +231,8 @@ class AppController extends ChangeNotifier {
       );
       localIp = await _discovery.getBestLocalIp();
       connectionMode = ConnectionMode.hosting;
-      statusNotice = 'Hosting offline room on ${localIp ?? 'this hotspot'}:$hostPort';
+      statusNotice =
+          'Hosting offline room on ${localIp ?? 'this hotspot'}:$hostPort';
       notifyListeners();
     } catch (e) {
       connectionMode = ConnectionMode.idle;
@@ -344,6 +310,11 @@ class AppController extends ChangeNotifier {
 
       _clientSub = channel.stream.listen(
         (dynamic raw) {
+          if (raw is List<int>) {
+            final bytes = raw is Uint8List ? raw : Uint8List.fromList(raw);
+            _handleIncomingAudio(bytes);
+            return;
+          }
           if (raw is! String) return;
           final packet = LinkPacket.tryDecode(raw);
           if (packet != null) {
@@ -469,6 +440,22 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  void _sendAudioFrame(Uint8List wireFrame) {
+    if (isHosting) {
+      _server.sendAudioFromHost(wireFrame, toPeerId: activeCallPeerId);
+    } else if (_clientChannel != null &&
+        connectionMode == ConnectionMode.connected) {
+      try {
+        _clientChannel!.sink.add(wireFrame);
+      } catch (_) {}
+    }
+  }
+
+  void _handleIncomingAudio(Uint8List wireFrame) {
+    if (callPhase != CallPhase.active) return;
+    _voice.playIncomingWireFrame(wireFrame);
+  }
+
   void _handlePeerLeft(String peerId) {
     peers.remove(peerId);
     peerGpsMap.remove(peerId);
@@ -536,7 +523,9 @@ class AppController extends ChangeNotifier {
         if (!existing) {
           GpsPin? pin;
           if (payload['pin'] is Map) {
-            pin = GpsPin.fromJson(Map<String, dynamic>.from(payload['pin'] as Map));
+            pin = GpsPin.fromJson(
+              Map<String, dynamic>.from(payload['pin'] as Map),
+            );
           }
           final msg = ChatMessage(
             id: msgId,
@@ -591,9 +580,10 @@ class AppController extends ChangeNotifier {
         activeCallPeerName = (packet.payload['callerName'] as String?) ??
             peers[packet.fromPeerId]?.name ??
             'Peer';
+        callErrorText = null;
         callPhase = CallPhase.incomingRinging;
         standbyDimMode = false;
-        await _rtc.startRingtone();
+        await _voice.startRingtone();
         notifyListeners();
         break;
 
@@ -603,18 +593,7 @@ class AppController extends ChangeNotifier {
           _ringTimeoutTimer?.cancel();
           callPhase = CallPhase.connecting;
           notifyListeners();
-          try {
-            final offer = await _rtc.createOffer();
-            await _rtc.setAudioOutput(audioOutput);
-            _sendPacket(
-              type: PacketType.webrtcOffer,
-              toPeerId: packet.fromPeerId,
-              payload: offer,
-            );
-          } catch (e) {
-            statusNotice = 'Mic/WebRTC error: $e';
-            await endCall(notifyPeer: true);
-          }
+          await _activateVoiceEngine();
         }
         break;
 
@@ -636,41 +615,6 @@ class AppController extends ChangeNotifier {
         if (packet.fromPeerId == activeCallPeerId) {
           isPeerMuted = (packet.payload['muted'] as bool?) ?? false;
           notifyListeners();
-        }
-        break;
-
-      case PacketType.webrtcOffer:
-        if (packet.fromPeerId == activeCallPeerId) {
-          try {
-            final answer = await _rtc.handleOfferAndCreateAnswer(packet.payload);
-            await _rtc.setAudioOutput(audioOutput);
-            _sendPacket(
-              type: PacketType.webrtcAnswer,
-              toPeerId: packet.fromPeerId,
-              payload: answer,
-            );
-            callPhase = CallPhase.active;
-            _startCallTimer();
-            notifyListeners();
-          } catch (e) {
-            statusNotice = 'Could not answer call audio: $e';
-            await endCall(notifyPeer: true);
-          }
-        }
-        break;
-
-      case PacketType.webrtcAnswer:
-        if (packet.fromPeerId == activeCallPeerId) {
-          await _rtc.handleAnswer(packet.payload);
-          callPhase = CallPhase.active;
-          _startCallTimer();
-          notifyListeners();
-        }
-        break;
-
-      case PacketType.webrtcIce:
-        if (packet.fromPeerId == activeCallPeerId) {
-          await _rtc.addRemoteIceCandidate(packet.payload);
         }
         break;
 
@@ -771,7 +715,7 @@ class AppController extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
-  // LIVE PHONE CALL (OFFLINE WEBRTC)
+  // LIVE PHONE CALL (DIRECT NATIVE PCM16 OVER LOCAL WEBSOCKET)
   // ---------------------------------------------------------------------------
 
   Future<void> startCall({PeerInfo? target}) async {
@@ -793,14 +737,12 @@ class AppController extends ChangeNotifier {
     activeCallPeerName = peer.name;
     callPhase = CallPhase.outgoingRinging;
     callDurationSeconds = 0;
-    callAudioStats = null;
-    iceConnectionLabel = 'connecting';
+    voiceStats = null;
+    callErrorText = null;
     isLocalMuted = false;
     isPeerMuted = false;
     currentTabIndex = 2;
     notifyListeners();
-
-    await _rtc.prepareAudioForCall(output: audioOutput);
 
     _sendPacket(
       type: PacketType.callInvite,
@@ -821,7 +763,7 @@ class AppController extends ChangeNotifier {
     if (callPhase != CallPhase.incomingRinging || activeCallPeerId == null) {
       return;
     }
-    await _rtc.stopRingtone();
+    await _voice.stopRingtone();
 
     final micGranted = await _ensureMicPermission();
     if (!micGranted) {
@@ -831,22 +773,36 @@ class AppController extends ChangeNotifier {
     }
 
     callPhase = CallPhase.connecting;
-    callAudioStats = null;
-    iceConnectionLabel = 'connecting';
+    voiceStats = null;
+    callErrorText = null;
     currentTabIndex = 2;
     notifyListeners();
-
-    await _rtc.prepareAudioForCall(output: audioOutput);
 
     _sendPacket(
       type: PacketType.callAccept,
       toPeerId: activeCallPeerId!,
     );
+
+    await _activateVoiceEngine();
+  }
+
+  Future<void> _activateVoiceEngine() async {
+    try {
+      await _voice.startCallAudio(output: audioOutput);
+      callPhase = CallPhase.active;
+      callErrorText = null;
+      _startCallTimer();
+      notifyListeners();
+    } catch (e) {
+      callErrorText = 'Audio error: $e';
+      statusNotice = callErrorText;
+      await endCall(notifyPeer: true);
+    }
   }
 
   Future<void> declineIncomingCall() async {
     final target = activeCallPeerId;
-    await _rtc.stopRingtone();
+    await _voice.stopRingtone();
     if (target != null) {
       _sendPacket(type: PacketType.callDecline, toPeerId: target);
     }
@@ -860,13 +816,13 @@ class AppController extends ChangeNotifier {
     if (notifyPeer && target != null) {
       _sendPacket(type: PacketType.callEnd, toPeerId: target);
     }
-    await _rtc.closeCall();
+    await _voice.stopRingtone();
+    await _voice.stopCallAudio();
     callPhase = CallPhase.idle;
     activeCallPeerId = null;
     activeCallPeerName = null;
     callDurationSeconds = 0;
-    callAudioStats = null;
-    iceConnectionLabel = 'connecting';
+    voiceStats = null;
     isLocalMuted = false;
     isPeerMuted = false;
     notifyListeners();
@@ -874,7 +830,7 @@ class AppController extends ChangeNotifier {
 
   Future<void> toggleMute() async {
     isLocalMuted = !isLocalMuted;
-    await _rtc.setMuted(isLocalMuted);
+    await _voice.setMuted(isLocalMuted);
     if (activeCallPeerId != null) {
       _sendPacket(
         type: PacketType.callMute,
@@ -888,7 +844,7 @@ class AppController extends ChangeNotifier {
   Future<void> cycleAudioOutput() async {
     const order = AudioOutputMode.values;
     audioOutput = order[(order.indexOf(audioOutput) + 1) % order.length];
-    await _rtc.setAudioOutput(audioOutput);
+    await _voice.setAudioOutput(audioOutput);
     notifyListeners();
   }
 
@@ -903,6 +859,9 @@ class AppController extends ChangeNotifier {
 
   Future<bool> _ensureMicPermission() async {
     try {
+      if (!kIsWeb && Platform.isIOS) {
+        return await _voice.requestIosMicPermission();
+      }
       final status = await Permission.microphone.request();
       return status.isGranted;
     } catch (_) {
@@ -969,10 +928,11 @@ class AppController extends ChangeNotifier {
     _heartbeatTimer?.cancel();
     _reconnectTimer?.cancel();
     _serverPacketSub?.cancel();
+    _serverAudioSub?.cancel();
     _serverDisconnectSub?.cancel();
     _clientSub?.cancel();
     _server.dispose();
-    _rtc.dispose();
+    _voice.dispose();
     _gps.dispose();
     _chatStorage.dispose();
     super.dispose();

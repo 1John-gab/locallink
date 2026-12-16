@@ -4,10 +4,11 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import '../models/protocol.dart';
+import 'audio_mixer.dart';
+import 'voice_call_service.dart';
 
-/// Embedded offline HTTP + WebSocket + UDP beacon server running directly
-/// inside the Host phone (zero laptop or internet required).
-/// Handles both JSON control/chat/GPS packets and low-latency binary PCM16 voice frames.
+/// Embedded offline HTTP + WebSocket + UDP beacon server + 20 ms N-1 Group Audio Mixer
+/// running directly inside the Host phone (zero laptop or internet required).
 class LocalLinkServer {
   static const int defaultPort = 8765;
   static const int discoveryUdpPort = 8766;
@@ -15,14 +16,21 @@ class LocalLinkServer {
   HttpServer? _httpServer;
   RawDatagramSocket? _udpBeacon;
   Timer? _beaconTimer;
+  Timer? _mixTimer;
 
   final Map<WebSocket, String?> _clientPeerIds = {};
+  final GroupAudioMixer _mixer = GroupAudioMixer();
+  final Set<String> _callParticipants = {};
+  Set<String> _lastSpeakingPeers = {};
+
   final StreamController<LinkPacket> _incomingController =
       StreamController<LinkPacket>.broadcast();
   final StreamController<Uint8List> _incomingAudioController =
       StreamController<Uint8List>.broadcast();
   final StreamController<String> _peerDisconnectedController =
       StreamController<String>.broadcast();
+  final StreamController<Set<String>> _speakingPeersController =
+      StreamController<Set<String>>.broadcast();
 
   String _roomId = 'room-1';
   String _hostPeerId = '';
@@ -32,10 +40,12 @@ class LocalLinkServer {
   bool get isRunning => _httpServer != null;
   int get port => _port;
   int get connectedClientCount => _clientPeerIds.length;
+  Set<String> get callParticipants => Set.unmodifiable(_callParticipants);
 
   Stream<LinkPacket> get incomingPackets => _incomingController.stream;
   Stream<Uint8List> get incomingAudioFrames => _incomingAudioController.stream;
   Stream<String> get peerDisconnected => _peerDisconnectedController.stream;
+  Stream<Set<String>> get speakingPeersStream => _speakingPeersController.stream;
 
   Future<int> start({
     required String roomId,
@@ -63,6 +73,75 @@ class LocalLinkServer {
   void updateHostName(String hostName) {
     _hostName = hostName;
   }
+
+  /// Updates the authoritative set of peers currently in the group voice call.
+  /// Automatically starts/stops the 20 ms N-1 mixer loop as needed.
+  void setCallParticipants(Set<String> participants) {
+    _callParticipants
+      ..clear()
+      ..addAll(participants);
+
+    if (_callParticipants.length >= 2) {
+      _mixTimer ??= Timer.periodic(
+        const Duration(milliseconds: 20),
+        (_) => _runMixTick(),
+      );
+    } else {
+      _stopMixer();
+    }
+  }
+
+  /// Feeds the Host phone's own microphone PCM16 frame into the N-1 group mixer.
+  void pushHostAudioWireFrame(Uint8List wireFrame) {
+    if (!_callParticipants.contains(_hostPeerId)) return;
+    final pcm = VoiceCallService.decodeWireFrame(wireFrame);
+    if (pcm != null) {
+      _mixer.pushFrame(_hostPeerId, pcm);
+    }
+  }
+
+  void _runMixTick() {
+    if (_callParticipants.length < 2) {
+      _stopMixer();
+      return;
+    }
+
+    final result = _mixer.mixTick(_callParticipants);
+
+    for (final entry in result.framesByRecipient.entries) {
+      final recipientId = entry.key;
+      final wireFrame = VoiceCallService.encodeWireFrame(entry.value);
+      if (recipientId == _hostPeerId) {
+        if (!_incomingAudioController.isClosed) {
+          _incomingAudioController.add(wireFrame);
+        }
+      } else {
+        _sendBinaryToPeerClient(recipientId, wireFrame);
+      }
+    }
+
+    if (!_setEquals(_lastSpeakingPeers, result.speakingPeers)) {
+      _lastSpeakingPeers = Set<String>.from(result.speakingPeers);
+      if (!_speakingPeersController.isClosed) {
+        _speakingPeersController.add(_lastSpeakingPeers);
+      }
+    }
+  }
+
+  void _stopMixer() {
+    _mixTimer?.cancel();
+    _mixTimer = null;
+    _mixer.clear();
+    if (_lastSpeakingPeers.isNotEmpty) {
+      _lastSpeakingPeers = {};
+      if (!_speakingPeersController.isClosed) {
+        _speakingPeersController.add(const {});
+      }
+    }
+  }
+
+  bool _setEquals(Set<String> a, Set<String> b) =>
+      a.length == b.length && a.containsAll(b);
 
   Future<void> _handleHttpRequest(HttpRequest request) async {
     if (request.uri.path == '/health') {
@@ -108,9 +187,13 @@ class LocalLinkServer {
       (dynamic raw) {
         if (raw is List<int>) {
           final bytes = raw is Uint8List ? raw : Uint8List.fromList(raw);
-          _relayBinaryToClients(bytes, excludeSocket: socket);
-          if (!_incomingAudioController.isClosed) {
-            _incomingAudioController.add(bytes);
+          final senderPeerId = _clientPeerIds[socket];
+          if (senderPeerId != null &&
+              _callParticipants.contains(senderPeerId)) {
+            final pcm = VoiceCallService.decodeWireFrame(bytes);
+            if (pcm != null) {
+              _mixer.pushFrame(senderPeerId, pcm);
+            }
           }
           return;
         }
@@ -122,7 +205,7 @@ class LocalLinkServer {
           _clientPeerIds[socket] = packet.fromPeerId;
         }
 
-        // Relay to other clients if broadcast or directed to another client.
+        // Relay JSON packets to other clients if broadcast or directed to another client.
         if (packet.toPeerId == 'all') {
           _relayToClients(packet, excludeSocket: socket);
         } else if (packet.toPeerId != _hostPeerId) {
@@ -144,10 +227,15 @@ class LocalLinkServer {
 
   void _handleClientClosed(WebSocket socket) {
     final removedPeerId = _clientPeerIds.remove(socket);
-    if (removedPeerId != null &&
-        removedPeerId.isNotEmpty &&
-        !_peerDisconnectedController.isClosed) {
-      _peerDisconnectedController.add(removedPeerId);
+    if (removedPeerId != null && removedPeerId.isNotEmpty) {
+      _callParticipants.remove(removedPeerId);
+      _mixer.removePeer(removedPeerId);
+      if (_callParticipants.length < 2) {
+        _stopMixer();
+      }
+      if (!_peerDisconnectedController.isClosed) {
+        _peerDisconnectedController.add(removedPeerId);
+      }
     }
   }
 
@@ -160,38 +248,14 @@ class LocalLinkServer {
     }
   }
 
-  /// Sends a raw binary voice frame from the Host to connected client(s).
-  void sendAudioFromHost(Uint8List frame, {String? toPeerId}) {
-    if (toPeerId == null || toPeerId == 'all') {
-      _relayBinaryToClients(frame);
-      return;
-    }
+  void _sendBinaryToPeerClient(String peerId, Uint8List frame) {
     for (final entry in _clientPeerIds.entries) {
-      if (entry.value == toPeerId && entry.key.readyState == WebSocket.open) {
+      if (entry.value == peerId && entry.key.readyState == WebSocket.open) {
         try {
           entry.key.add(frame);
         } catch (_) {}
         return;
       }
-    }
-  }
-
-  void _relayBinaryToClients(Uint8List frame, {WebSocket? excludeSocket}) {
-    final stale = <WebSocket>[];
-    for (final socket in _clientPeerIds.keys) {
-      if (socket == excludeSocket) continue;
-      if (socket.readyState == WebSocket.open) {
-        try {
-          socket.add(frame);
-        } catch (_) {
-          stale.add(socket);
-        }
-      } else {
-        stale.add(socket);
-      }
-    }
-    for (final socket in stale) {
-      _handleClientClosed(socket);
     }
   }
 
@@ -263,6 +327,8 @@ class LocalLinkServer {
   }
 
   Future<void> stop() async {
+    _stopMixer();
+    _callParticipants.clear();
     _beaconTimer?.cancel();
     _beaconTimer = null;
     _udpBeacon?.close();
@@ -285,5 +351,6 @@ class LocalLinkServer {
     await _incomingController.close();
     await _incomingAudioController.close();
     await _peerDisconnectedController.close();
+    await _speakingPeersController.close();
   }
 }

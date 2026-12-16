@@ -1,21 +1,18 @@
 import 'dart:convert';
 
 /// All message types exchanged over LocalLink's offline LAN WebSocket.
-/// Designed around roomId + peerId so scaling from 2 phones to 3+ later
-/// requires no protocol changes.
+/// Supports 2 to 6+ phones in one room for chat, group voice calls, and GPS.
 class PacketType {
   static const String peerHello = 'peer_hello';
   static const String peerList = 'peer_list';
   static const String chat = 'chat';
   static const String chatAck = 'chat_ack';
   static const String callInvite = 'call_invite';
-  static const String callAccept = 'call_accept';
+  static const String callJoin = 'call_join';
+  static const String callLeave = 'call_leave';
   static const String callDecline = 'call_decline';
-  static const String callEnd = 'call_end';
   static const String callMute = 'call_mute';
-  static const String webrtcOffer = 'webrtc_offer';
-  static const String webrtcAnswer = 'webrtc_answer';
-  static const String webrtcIce = 'webrtc_ice';
+  static const String callRoster = 'call_roster';
   static const String gpsUpdate = 'gps_update';
   static const String ping = 'ping';
   static const String pong = 'pong';

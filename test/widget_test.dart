@@ -3,7 +3,7 @@ import 'package:locallink/main.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
-  testWidgets('LocalLinkApp renders Connect, Chat, Call, and GPS tabs',
+  testWidgets('LocalLinkApp renders Connect, Chat, Call, and GPS Range tabs',
       (WidgetTester tester) async {
     await tester.pumpWidget(const LocalLinkApp());
     await tester.pump(const Duration(milliseconds: 200));
@@ -26,6 +26,7 @@ void main() {
 
     await tester.tap(find.descendant(of: navBar, matching: find.text('GPS')));
     await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text('Offline GPS Radar'), findsOneWidget);
+    expect(find.text('Offline GPS & Range Radar'), findsOneWidget);
+    expect(find.text('Hotspot Call Range Tester'), findsOneWidget);
   });
 }

@@ -56,7 +56,10 @@ class _ChatScreenState extends State<ChatScreen> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final peer = ctrl.primaryPeer;
-    final dist = ctrl.peerDistanceMeters;
+    final dist = ctrl.farthestPeerDistanceMeters;
+    final headerTitle = ctrl.peers.length > 1
+        ? 'Group Room (${ctrl.peers.length + 1} phones)'
+        : (peer?.name ?? 'Offline Room Chat');
 
     return Column(
       children: [
@@ -73,14 +76,14 @@ class _ChatScreenState extends State<ChatScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      peer?.name ?? 'Offline Room Chat',
+                      headerTitle,
                       style: theme.textTheme.titleMedium?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
                     ),
                     Text(
                       ctrl.isOnlineLink
-                          ? 'Offline LAN${dist != null ? ' · ${GeoMath.formatDistance(dist)} away' : ''}'
+                          ? 'Offline LAN${dist != null ? ' · ${GeoMath.formatDistance(dist)}' : ''}'
                           : 'Offline · Messages queue until connected',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: ctrl.isOnlineLink ? Colors.green : cs.onSurfaceVariant,
@@ -96,9 +99,11 @@ class _ChatScreenState extends State<ChatScreen> {
                   icon: const Icon(Icons.delete_outline, size: 20),
                 ),
               FilledButton.icon(
-                onPressed: ctrl.isOnlineLink ? () => ctrl.startCall() : null,
+                onPressed: ctrl.isOnlineLink ? ctrl.startOrJoinGroupCall : null,
                 icon: const Icon(Icons.call, size: 18),
-                label: const Text('Call'),
+                label: Text(
+                  ctrl.canJoinActiveGroupCall ? 'Join' : 'Call',
+                ),
               ),
             ],
           ),

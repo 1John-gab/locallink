@@ -7,8 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 enum AudioOutputMode {
-  speaker,
   earpiece,
+  speaker,
   bluetooth,
 }
 
@@ -51,10 +51,12 @@ class VoiceStreamStats {
 }
 
 /// Direct native LAN voice engine (16 kHz mono PCM16) over LocalLink's WebSocket.
-/// No WebRTC / ICE / STUN / TURN required — wherever offline chat connects,
-/// live two-way voice flows over the exact same socket.
+/// Includes a gentle noise gate and loudspeaker far-end echo suppressor so 2–6+
+/// phones can talk cleanly on both Earpiece and Speakerphone.
 class VoiceCallService {
   static const int voiceFrameMagic = 0x01;
+  static const double _noiseGateThreshold = 0.015;
+  static const int _speakerEchoTailMs = 180;
   static const MethodChannel _methodChannel =
       MethodChannel('com.locallink/voice');
   static const EventChannel _micEventChannel =
@@ -65,10 +67,13 @@ class VoiceCallService {
   Timer? _statsTimer;
 
   bool _running = false;
+  AudioOutputMode _currentOutput = AudioOutputMode.earpiece;
   int _bytesSent = 0;
   int _bytesReceived = 0;
   double _micLevel = 0.0;
   double _peerLevel = 0.0;
+  int _lastPeerSpeechMs = 0;
+  double _recentPeerLevel = 0.0;
 
   void Function(Uint8List wireFrame)? onOutgoingAudioFrame;
   void Function(VoiceStreamStats stats)? onStatsUpdated;
@@ -100,8 +105,43 @@ class VoiceCallService {
       sumSquares += sample * sample;
     }
     final rms = math.sqrt(sumSquares / sampleCount);
-    // Boost speech range slightly so normal talking fills the meter clearly.
     return (rms * 3.5).clamp(0.0, 1.0);
+  }
+
+  /// Applies gentle noise gating and loudspeaker far-end echo ducking.
+  /// Returns null when gated to silence (saves hotspot bandwidth & keeps group mix clean).
+  static Uint8List? processOutgoingPcm(
+    Uint8List pcmBytes, {
+    required bool isSpeakerMode,
+    required bool peerSpeakingRecently,
+    required double recentPeerLevel,
+  }) {
+    final level = computeRmsLevel(pcmBytes);
+    if (level < _noiseGateThreshold) {
+      return null;
+    }
+
+    // On loudspeaker, duck outgoing mic while far-end audio is playing out of
+    // our speaker unless the local user speaks noticeably louder (double-talk).
+    if (isSpeakerMode &&
+        peerSpeakingRecently &&
+        level < recentPeerLevel * 1.35) {
+      return scalePcm(pcmBytes, 0.08);
+    }
+
+    return pcmBytes;
+  }
+
+  static Uint8List scalePcm(Uint8List pcmBytes, double gain) {
+    final out = Uint8List(pcmBytes.length);
+    final srcBd = ByteData.sublistView(pcmBytes);
+    final dstBd = ByteData.sublistView(out);
+    final count = pcmBytes.length ~/ 2;
+    for (var i = 0; i < count; i++) {
+      final v = (srcBd.getInt16(i * 2, Endian.little) * gain).round();
+      dstBd.setInt16(i * 2, v.clamp(-32768, 32767), Endian.little);
+    }
+    return out;
   }
 
   Future<bool> requestIosMicPermission() async {
@@ -155,16 +195,31 @@ class VoiceCallService {
     await stopRingtone();
     await stopCallAudio();
 
+    _currentOutput = output;
     _bytesSent = 0;
     _bytesReceived = 0;
     _micLevel = 0.0;
     _peerLevel = 0.0;
+    _lastPeerSpeechMs = 0;
+    _recentPeerLevel = 0.0;
 
     _micSub = _micEventChannel.receiveBroadcastStream().listen(
       (dynamic event) {
         if (!_running || event is! Uint8List || event.isEmpty) return;
-        _micLevel = computeRmsLevel(event);
-        final wire = encodeWireFrame(event);
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final peerRecent = (now - _lastPeerSpeechMs) <= _speakerEchoTailMs;
+        final processed = processOutgoingPcm(
+          event,
+          isSpeakerMode: _currentOutput == AudioOutputMode.speaker,
+          peerSpeakingRecently: peerRecent,
+          recentPeerLevel: _recentPeerLevel,
+        );
+        if (processed == null) {
+          _micLevel *= 0.5;
+          return;
+        }
+        _micLevel = computeRmsLevel(processed);
+        final wire = encodeWireFrame(processed);
         _bytesSent += wire.length;
         onOutgoingAudioFrame?.call(wire);
       },
@@ -187,7 +242,6 @@ class VoiceCallService {
           peerLevel: _peerLevel,
         ),
       );
-      // Smoothly decay meters when silent.
       _micLevel *= 0.65;
       _peerLevel *= 0.65;
     });
@@ -199,7 +253,12 @@ class VoiceCallService {
     if (pcm == null || pcm.isEmpty) return;
 
     _bytesReceived += wireFrame.length;
-    _peerLevel = computeRmsLevel(pcm);
+    final level = computeRmsLevel(pcm);
+    _peerLevel = level;
+    if (level > 0.05) {
+      _lastPeerSpeechMs = DateTime.now().millisecondsSinceEpoch;
+      _recentPeerLevel = level;
+    }
     _methodChannel.invokeMethod<void>('play', {'pcm': pcm}).catchError((_) {});
   }
 
@@ -211,6 +270,7 @@ class VoiceCallService {
   }
 
   Future<void> setAudioOutput(AudioOutputMode mode) async {
+    _currentOutput = mode;
     try {
       await _methodChannel.invokeMethod<void>('setRoute', {
         'route': mode.nativeValue,

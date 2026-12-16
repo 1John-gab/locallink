@@ -183,7 +183,11 @@ final class VoiceEngine: NSObject, FlutterStreamHandler {
     engine.prepare()
     try engine.start()
     player.play()
-    applyRoute(route: route)
+    if route == "speaker" {
+      try? session.overrideOutputAudioPort(.speaker)
+    } else {
+      try? session.overrideOutputAudioPort(.none)
+    }
   }
 
   private func processInputBuffer(_ buffer: AVAudioPCMBuffer) {
@@ -293,13 +297,10 @@ final class VoiceEngine: NSObject, FlutterStreamHandler {
   }
 
   private func applyRoute(route: String) {
+    // Only override output port while AVAudioEngine is running; re-calling setCategory
+    // mid-call resets Apple's VoiceProcessingIO hardware echo cancellation.
     let session = AVAudioSession.sharedInstance()
     do {
-      var options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
-      if route == "speaker" {
-        options.insert(.defaultToSpeaker)
-      }
-      try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
       if route == "speaker" {
         try session.overrideOutputAudioPort(.speaker)
       } else {

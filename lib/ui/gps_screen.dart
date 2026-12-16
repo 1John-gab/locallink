@@ -6,8 +6,30 @@ import 'package:provider/provider.dart';
 import '../models/gps_point.dart';
 import '../state/app_controller.dart';
 
+class _RadarPeerPlot {
+  final String name;
+  final double distanceMeters;
+  final double bearingDegrees;
+  final Color color;
+
+  const _RadarPeerPlot({
+    required this.name,
+    required this.distanceMeters,
+    required this.bearingDegrees,
+    required this.color,
+  });
+}
+
 class GpsScreen extends StatelessWidget {
   const GpsScreen({super.key});
+
+  static const List<Color> _peerPalette = [
+    Colors.green,
+    Colors.orange,
+    Colors.purple,
+    Colors.teal,
+    Colors.pink,
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -16,10 +38,27 @@ class GpsScreen extends StatelessWidget {
     final cs = theme.colorScheme;
 
     final me = ctrl.localGps;
-    final peerGps = ctrl.primaryPeerGps;
-    final dist = ctrl.peerDistanceMeters;
-    final bearing = ctrl.peerBearingDegrees;
+    final distances = ctrl.peerDistancesMeters;
+    final bearings = ctrl.peerBearingsDegrees;
+    final farthest = ctrl.farthestPeerDistanceMeters;
     final heading = ctrl.compassHeadingDegrees ?? 0.0;
+
+    final radarPeers = <_RadarPeerPlot>[];
+    var colorIdx = 0;
+    for (final entry in distances.entries) {
+      final pid = entry.key;
+      final brg = bearings[pid];
+      if (brg == null) continue;
+      radarPeers.add(
+        _RadarPeerPlot(
+          name: ctrl.peers[pid]?.name ?? 'Peer',
+          distanceMeters: entry.value,
+          bearingDegrees: brg,
+          color: _peerPalette[colorIdx % _peerPalette.length],
+        ),
+      );
+      colorIdx++;
+    }
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -31,7 +70,7 @@ class GpsScreen extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Offline GPS Radar',
+                    'Offline GPS & Range Radar',
                     style: theme.textTheme.titleLarge?.copyWith(
                       fontWeight: FontWeight.bold,
                     ),
@@ -39,7 +78,7 @@ class GpsScreen extends StatelessWidget {
                   Text(
                     me != null
                         ? 'Satellite GPS · ±${me.accuracyMeters.round()} m accuracy'
-                        : 'Zero mobile data · Uses device GPS chip',
+                        : 'Zero mobile data · Toggle ON to test call range in meters',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: cs.onSurfaceVariant,
                     ),
@@ -53,9 +92,60 @@ class GpsScreen extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
 
-        // Live Compass Radar Canvas
+        // Range Limit Tester Card
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      'Hotspot Call Range Tester',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: ctrl.maxTestedDistanceMeters > 0
+                          ? ctrl.resetMaxTestedDistance
+                          : null,
+                      child: const Text('Reset Max'),
+                    ),
+                  ],
+                ),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _MetricColumn(
+                      label: 'Farthest Peer',
+                      value: farthest != null
+                          ? GeoMath.formatDistance(farthest)
+                          : '—',
+                    ),
+                    _MetricColumn(
+                      label: 'Max Reached',
+                      value: ctrl.maxTestedDistanceMeters > 0
+                          ? GeoMath.formatDistance(ctrl.maxTestedDistanceMeters)
+                          : '—',
+                    ),
+                    _MetricColumn(
+                      label: 'Link Health',
+                      value: ctrl.linkHealthLabel,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+
+        // Live Multi-Peer Compass Radar Canvas
         Center(
           child: SizedBox(
             width: 240,
@@ -65,113 +155,72 @@ class GpsScreen extends StatelessWidget {
                 ringColor: cs.outlineVariant,
                 labelColor: cs.onSurfaceVariant,
                 selfColor: cs.primary,
-                peerColor: (dist != null && dist > 75)
-                    ? Colors.orange
-                    : Colors.green,
-                distanceMeters: dist,
-                bearingDegrees: bearing,
+                peers: radarPeers,
                 deviceHeadingDegrees: heading,
               ),
             ),
           ),
         ),
+        const SizedBox(height: 8),
+
+        if (ctrl.compassHeadingDegrees != null)
+          Center(
+            child: Text(
+              'Phone heading: ${ctrl.compassHeadingDegrees!.round()}° ${GeoMath.cardinalDirection(ctrl.compassHeadingDegrees!)}',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ),
         const SizedBox(height: 12),
 
-        // Distance & Direction Summary
-        Center(
-          child: Column(
-            children: [
-              Text(
-                dist != null && bearing != null
-                    ? '${GeoMath.formatDistance(dist)} · ${GeoMath.cardinalDirection(bearing)} (${bearing.round()}°)'
-                    : ctrl.gpsSharingEnabled
-                        ? 'Waiting for both phones\' GPS fix...'
-                        : 'Toggle GPS Sharing ON to track distance',
-                style: theme.textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.bold,
-                  fontFamily: dist != null ? 'monospace' : null,
+        // Per-Peer Distance List (supports 1 to 6+ peers cleanly)
+        if (radarPeers.isEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Text(
+                ctrl.gpsSharingEnabled
+                    ? 'Waiting for peers to toggle GPS Sharing ON (step outdoors for quick satellite lock)...'
+                    : 'Toggle GPS Sharing ON on all phones to measure live meter distance.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
                 ),
-                textAlign: TextAlign.center,
               ),
-              if (ctrl.compassHeadingDegrees != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
+            ),
+          )
+        else
+          ...radarPeers.map(
+            (p) => Card(
+              child: ListTile(
+                dense: true,
+                leading: CircleAvatar(
+                  radius: 14,
+                  backgroundColor: p.color,
                   child: Text(
-                    'Phone heading: ${ctrl.compassHeadingDegrees!.round()}° ${GeoMath.cardinalDirection(ctrl.compassHeadingDegrees!)}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
+                    p.name.isNotEmpty ? p.name[0].toUpperCase() : 'P',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
                     ),
                   ),
                 ),
-            ],
+                title: Text(p.name),
+                subtitle: Text(
+                  '${GeoMath.cardinalDirection(p.bearingDegrees)} (${p.bearingDegrees.round()}°)',
+                ),
+                trailing: Text(
+                  GeoMath.formatDistance(p.distanceMeters),
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
           ),
-        ),
-        const SizedBox(height: 16),
-
-        // Coordinates cards
-        Row(
-          children: [
-            Expanded(
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Your GPS',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        me != null
-                            ? '${me.lat.toStringAsFixed(5)}\n${me.lng.toStringAsFixed(5)}'
-                            : 'Not active',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontFamily: 'monospace',
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        ctrl.primaryPeer?.name ?? 'Peer GPS',
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          color: cs.onSurfaceVariant,
-                        ),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        peerGps != null
-                            ? '${peerGps.lat.toStringAsFixed(5)}\n${peerGps.lng.toStringAsFixed(5)}'
-                            : 'Not shared yet',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontFamily: 'monospace',
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
 
         FilledButton.icon(
           onPressed: () async {
@@ -188,22 +237,49 @@ class GpsScreen extends StatelessWidget {
   }
 }
 
+class _MetricColumn extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _MetricColumn({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          value,
+          style: theme.textTheme.titleSmall?.copyWith(
+            fontFamily: 'monospace',
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _RadarPainter extends CustomPainter {
   final Color ringColor;
   final Color labelColor;
   final Color selfColor;
-  final Color peerColor;
-  final double? distanceMeters;
-  final double? bearingDegrees;
+  final List<_RadarPeerPlot> peers;
   final double deviceHeadingDegrees;
 
   const _RadarPainter({
     required this.ringColor,
     required this.labelColor,
     required this.selfColor,
-    required this.peerColor,
-    required this.distanceMeters,
-    required this.bearingDegrees,
+    required this.peers,
     required this.deviceHeadingDegrees,
   });
 
@@ -232,7 +308,6 @@ class _RadarPainter extends CustomPainter {
       ringPaint,
     );
 
-    // Draw cardinal labels rotated smoothly by compass heading.
     final cardinals = [('N', 0.0), ('E', 90.0), ('S', 180.0), ('W', 270.0)];
     for (final (label, deg) in cardinals) {
       final relRad = (deg - deviceHeadingDegrees - 90.0) * math.pi / 180.0;
@@ -254,14 +329,18 @@ class _RadarPainter extends CustomPainter {
       tp.paint(canvas, pos - Offset(tp.width / 2, tp.height / 2));
     }
 
-    // Draw self dot at center.
     canvas.drawCircle(center, 6, Paint()..color = selfColor);
 
-    // Draw peer vector & dot when both coordinates exist.
-    if (distanceMeters != null && bearingDegrees != null) {
+    // Dynamic range scale (at least 120 m, scales up automatically if farther).
+    var scaleMax = 120.0;
+    for (final p in peers) {
+      if (p.distanceMeters > scaleMax) scaleMax = p.distanceMeters * 1.1;
+    }
+
+    for (final p in peers) {
       final relRad =
-          (bearingDegrees! - deviceHeadingDegrees - 90.0) * math.pi / 180.0;
-      final norm = (distanceMeters! / 120.0).clamp(0.18, 0.94);
+          (p.bearingDegrees - deviceHeadingDegrees - 90.0) * math.pi / 180.0;
+      final norm = (p.distanceMeters / scaleMax).clamp(0.18, 0.94);
       final peerOffset = Offset(
         center.dx + math.cos(relRad) * maxRadius * norm,
         center.dy + math.sin(relRad) * maxRadius * norm,
@@ -271,26 +350,22 @@ class _RadarPainter extends CustomPainter {
         center,
         peerOffset,
         Paint()
-          ..color = peerColor
-          ..strokeWidth = 3
+          ..color = p.color.withValues(alpha: 0.75)
+          ..strokeWidth = 2.5
           ..strokeCap = StrokeCap.round,
       );
-      canvas.drawCircle(peerOffset, 8, Paint()..color = peerColor);
+      canvas.drawCircle(peerOffset, 7, Paint()..color = p.color);
       canvas.drawCircle(
         peerOffset,
-        8,
+        7,
         Paint()
           ..color = Colors.white
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 2,
+          ..strokeWidth = 1.8,
       );
     }
   }
 
   @override
-  bool shouldRepaint(covariant _RadarPainter oldDelegate) {
-    return oldDelegate.distanceMeters != distanceMeters ||
-        oldDelegate.bearingDegrees != bearingDegrees ||
-        oldDelegate.deviceHeadingDegrees != deviceHeadingDegrees;
-  }
+  bool shouldRepaint(covariant _RadarPainter oldDelegate) => true;
 }

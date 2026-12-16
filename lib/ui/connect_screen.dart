@@ -347,8 +347,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
                       icon: const Icon(Icons.chat_bubble_outline),
                     ),
                     IconButton.filled(
-                      tooltip: 'Live Call',
-                      onPressed: () => ctrl.startCall(target: peer),
+                      tooltip: ctrl.isGroupCallActive
+                          ? 'Join Group Call'
+                          : 'Start Group Call',
+                      onPressed: ctrl.startOrJoinGroupCall,
                       icon: const Icon(Icons.call),
                     ),
                   ],

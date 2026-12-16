@@ -36,7 +36,7 @@ class HomeShell extends StatelessWidget {
           body: SafeArea(
             child: Column(
               children: [
-                // Active-call mini-banner when browsing other tabs
+                // Active-call mini-banner when you're in a call & browsing other tabs
                 if (ctrl.isInCall && ctrl.currentTabIndex != 2)
                   InkWell(
                     onTap: () => ctrl.setTab(2),
@@ -51,7 +51,7 @@ class HomeShell extends StatelessWidget {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           Text(
-                            'Live Call · ${ctrl.activeCallPeerName ?? 'Peer'} (${_formatDuration(ctrl.callDurationSeconds)})',
+                            'Group Call (${ctrl.callParticipantIds.length} in call) · ${_formatDuration(ctrl.callDurationSeconds)}',
                             style: const TextStyle(
                               color: Colors.white,
                               fontWeight: FontWeight.w600,
@@ -62,6 +62,39 @@ class HomeShell extends StatelessWidget {
                             style: TextStyle(
                               color: Colors.white,
                               decoration: TextDecoration.underline,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                // Join-Anytime banner when a group call is running and you haven't joined yet
+                if (ctrl.canJoinActiveGroupCall)
+                  InkWell(
+                    onTap: ctrl.joinActiveGroupCall,
+                    child: Container(
+                      width: double.infinity,
+                      color: Colors.green.shade700,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 9,
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text(
+                            'Group Call Active (${ctrl.callParticipantIds.length} in call)',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const Text(
+                            'Tap to Join →',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
                             ),
                           ),
                         ],
@@ -118,8 +151,12 @@ class HomeShell extends StatelessWidget {
                 label: 'Chat',
               ),
               NavigationDestination(
-                icon: Icon(
-                  ctrl.isInCall ? Icons.phone_in_talk : Icons.call_outlined,
+                icon: Badge(
+                  isLabelVisible: ctrl.isGroupCallActive,
+                  label: Text('${ctrl.callParticipantIds.length}'),
+                  child: Icon(
+                    ctrl.isInCall ? Icons.phone_in_talk : Icons.call_outlined,
+                  ),
                 ),
                 selectedIcon: const Icon(Icons.call),
                 label: 'Call',
@@ -133,7 +170,7 @@ class HomeShell extends StatelessWidget {
           ),
         ),
 
-        // Active-Session Dim Standby Overlay (keeps iOS & Android awake at low power)
+        // Active-Session Dim Standby Overlay
         if (ctrl.standbyDimMode)
           Positioned.fill(
             child: Material(
@@ -158,19 +195,22 @@ class HomeShell extends StatelessWidget {
                           const SizedBox(height: 16),
                           Text(
                             ctrl.isInCall
-                                ? 'On Call · ${_formatDuration(ctrl.callDurationSeconds)}'
-                                : (ctrl.isOnlineLink ? 'Connected · Ready' : 'Standby'),
+                                ? 'In Call (${ctrl.callParticipantIds.length}) · ${_formatDuration(ctrl.callDurationSeconds)}'
+                                : (ctrl.isOnlineLink
+                                    ? 'Connected · ${ctrl.peers.length + 1} phones'
+                                    : 'Standby'),
                             style: const TextStyle(
                               color: Colors.white,
-                              fontSize: 28,
+                              fontSize: 26,
                               fontFamily: 'monospace',
                               fontWeight: FontWeight.bold,
                             ),
+                            textAlign: TextAlign.center,
                           ),
-                          if (ctrl.peerDistanceMeters != null) ...[
+                          if (ctrl.farthestPeerDistanceMeters != null) ...[
                             const SizedBox(height: 8),
                             Text(
-                              'Peer ${GeoMath.formatDistance(ctrl.peerDistanceMeters!)} away',
+                              'Farthest peer: ${GeoMath.formatDistance(ctrl.farthestPeerDistanceMeters!)}',
                               style: const TextStyle(color: Colors.white70),
                             ),
                           ],
@@ -178,7 +218,8 @@ class HomeShell extends StatelessWidget {
                           const Text(
                             'Screen stays dimly awake so offline calls & messages arrive reliably.\nTap anywhere to wake.',
                             textAlign: TextAlign.center,
-                            style: TextStyle(color: Colors.white54, fontSize: 13),
+                            style:
+                                TextStyle(color: Colors.white54, fontSize: 13),
                           ),
                         ],
                       ),
@@ -189,7 +230,7 @@ class HomeShell extends StatelessWidget {
             ),
           ),
 
-        // Full-Screen Incoming Call Ring Overlay (Accept / Decline)
+        // Full-Screen Incoming Group Call Ring Overlay (Join / Decline)
         if (ctrl.callPhase == CallPhase.incomingRinging)
           Positioned.fill(
             child: Material(
@@ -200,17 +241,22 @@ class HomeShell extends StatelessWidget {
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Chip(
-                        avatar: Icon(Icons.wifi, size: 16),
-                        label: Text('Incoming Offline LAN Call'),
+                      Chip(
+                        avatar: const Icon(Icons.groups, size: 16),
+                        label: Text(
+                          ctrl.peers.length > 1
+                              ? 'Incoming Offline Group Call'
+                              : 'Incoming Offline LAN Call',
+                        ),
                       ),
                       Column(
                         children: [
                           CircleAvatar(
                             radius: 54,
-                            backgroundColor: Colors.green.withValues(alpha: 0.16),
+                            backgroundColor:
+                                Colors.green.withValues(alpha: 0.16),
                             child: Text(
-                              (ctrl.activeCallPeerName ?? 'P')[0].toUpperCase(),
+                              (ctrl.callStartedByName ?? 'P')[0].toUpperCase(),
                               style: theme.textTheme.displayMedium?.copyWith(
                                 color: Colors.green,
                                 fontWeight: FontWeight.bold,
@@ -219,16 +265,14 @@ class HomeShell extends StatelessWidget {
                           ),
                           const SizedBox(height: 18),
                           Text(
-                            ctrl.activeCallPeerName ?? 'Peer',
+                            ctrl.callStartedByName ?? 'Peer',
                             style: theme.textTheme.headlineMedium?.copyWith(
                               fontWeight: FontWeight.bold,
                             ),
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            ctrl.peerDistanceMeters != null
-                                ? '${GeoMath.formatDistance(ctrl.peerDistanceMeters!)} away · Ringing...'
-                                : 'Ringing over Wi-Fi hotspot...',
+                            '${ctrl.callParticipantIds.length} in call · Ringing over hotspot...',
                             style: theme.textTheme.bodyMedium?.copyWith(
                               color: cs.onSurfaceVariant,
                             ),
@@ -242,7 +286,8 @@ class HomeShell extends StatelessWidget {
                               style: FilledButton.styleFrom(
                                 backgroundColor: cs.error,
                                 foregroundColor: cs.onError,
-                                padding: const EdgeInsets.symmetric(vertical: 16),
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 16),
                               ),
                               onPressed: ctrl.declineIncomingCall,
                               icon: const Icon(Icons.call_end),
@@ -255,11 +300,12 @@ class HomeShell extends StatelessWidget {
                               style: FilledButton.styleFrom(
                                 backgroundColor: Colors.green,
                                 foregroundColor: Colors.white,
-                                padding: const EdgeInsets.symmetric(vertical: 16),
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 16),
                               ),
-                              onPressed: ctrl.acceptIncomingCall,
+                              onPressed: ctrl.joinActiveGroupCall,
                               icon: const Icon(Icons.call),
-                              label: const Text('Accept'),
+                              label: const Text('Join Call'),
                             ),
                           ),
                         ],

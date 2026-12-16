@@ -73,6 +73,7 @@ class AppController extends ChangeNotifier {
   StreamSubscription<LinkPacket>? _serverPacketSub;
   StreamSubscription<Uint8List>? _serverAudioSub;
   StreamSubscription<String>? _serverDisconnectSub;
+  StreamSubscription<Set<String>>? _serverSpeakingSub;
   Timer? _heartbeatTimer;
   Timer? _reconnectTimer;
   int _lastPingSentMs = 0;
@@ -80,24 +81,28 @@ class AppController extends ChangeNotifier {
   // Chat state
   final List<ChatMessage> messages = [];
 
-  // Call state
+  // Group Call state (supports 2 to 6+ phones in one call)
   CallPhase callPhase = CallPhase.idle;
-  String? activeCallPeerId;
-  String? activeCallPeerName;
+  bool isGroupCallActive = false;
+  String? callStartedByPeerId;
+  String? callStartedByName;
+  final Set<String> callParticipantIds = {};
+  final Set<String> mutedPeerIds = {};
+  final Set<String> speakingPeerIds = {};
   int callDurationSeconds = 0;
   bool isLocalMuted = false;
-  bool isPeerMuted = false;
-  AudioOutputMode audioOutput = AudioOutputMode.speaker;
+  AudioOutputMode audioOutput = AudioOutputMode.earpiece;
   VoiceStreamStats? voiceStats;
   String? callErrorText;
   Timer? _callDurationTimer;
   Timer? _ringTimeoutTimer;
 
-  // GPS & Compass state
+  // GPS, Compass & Range Test state
   bool gpsSharingEnabled = false;
   GpsPoint? localGps;
   final Map<String, GpsPoint> peerGpsMap = {};
   double? compassHeadingDegrees;
+  double maxTestedDistanceMeters = 0.0;
   int _lastGpsBroadcastMs = 0;
 
   bool get isHosting => connectionMode == ConnectionMode.hosting;
@@ -109,8 +114,51 @@ class AppController extends ChangeNotifier {
   bool get isReconnecting => connectionMode == ConnectionMode.reconnecting;
   bool get isInCall =>
       callPhase == CallPhase.connecting || callPhase == CallPhase.active;
+  bool get canJoinActiveGroupCall =>
+      isOnlineLink &&
+      isGroupCallActive &&
+      !isInCall &&
+      callPhase != CallPhase.incomingRinging &&
+      callPhase != CallPhase.outgoingRinging;
 
   PeerInfo? get primaryPeer => peers.isEmpty ? null : peers.values.first;
+
+  String nameForPeer(String peerId) {
+    if (peerId == localPeerId) return '$deviceName (You)';
+    return peers[peerId]?.name ?? 'Peer';
+  }
+
+  /// Distance in meters from this phone to each peer that has shared GPS.
+  Map<String, double> get peerDistancesMeters {
+    final me = localGps;
+    if (me == null) return const {};
+    final map = <String, double>{};
+    for (final entry in peerGpsMap.entries) {
+      map[entry.key] = GeoMath.distanceMeters(
+        me.lat,
+        me.lng,
+        entry.value.lat,
+        entry.value.lng,
+      );
+    }
+    return map;
+  }
+
+  /// Compass bearing [0, 360) from this phone to each peer with GPS.
+  Map<String, double> get peerBearingsDegrees {
+    final me = localGps;
+    if (me == null) return const {};
+    final map = <String, double>{};
+    for (final entry in peerGpsMap.entries) {
+      map[entry.key] = GeoMath.bearingDegrees(
+        me.lat,
+        me.lng,
+        entry.value.lat,
+        entry.value.lng,
+      );
+    }
+    return map;
+  }
 
   GpsPoint? get primaryPeerGps {
     final p = primaryPeer;
@@ -121,17 +169,43 @@ class AppController extends ChangeNotifier {
   }
 
   double? get peerDistanceMeters {
-    final me = localGps;
-    final them = primaryPeerGps;
-    if (me == null || them == null) return null;
-    return GeoMath.distanceMeters(me.lat, me.lng, them.lat, them.lng);
+    final distances = peerDistancesMeters;
+    if (distances.isEmpty) return null;
+    final p = primaryPeer;
+    if (p != null && distances.containsKey(p.peerId)) {
+      return distances[p.peerId];
+    }
+    return distances.values.first;
+  }
+
+  double? get farthestPeerDistanceMeters {
+    final distances = peerDistancesMeters;
+    if (distances.isEmpty) return null;
+    var maxDist = 0.0;
+    for (final d in distances.values) {
+      if (d > maxDist) maxDist = d;
+    }
+    return maxDist;
   }
 
   double? get peerBearingDegrees {
-    final me = localGps;
-    final them = primaryPeerGps;
-    if (me == null || them == null) return null;
-    return GeoMath.bearingDegrees(me.lat, me.lng, them.lat, them.lng);
+    final bearings = peerBearingsDegrees;
+    if (bearings.isEmpty) return null;
+    final p = primaryPeer;
+    if (p != null && bearings.containsKey(p.peerId)) {
+      return bearings[p.peerId];
+    }
+    return bearings.values.first;
+  }
+
+  String get linkHealthLabel {
+    if (isReconnecting) return 'Out of Range';
+    if (!isOnlineLink) return 'Offline';
+    final ms = lastLatencyMs;
+    if (ms == null) return 'Connected';
+    if (ms < 45) return 'Strong ($ms ms)';
+    if (ms < 120) return 'Fair ($ms ms)';
+    return 'Edge ($ms ms)';
   }
 
   String get _platformTag {
@@ -164,6 +238,14 @@ class AppController extends ChangeNotifier {
     _serverPacketSub = _server.incomingPackets.listen(_handleIncomingPacket);
     _serverAudioSub = _server.incomingAudioFrames.listen(_handleIncomingAudio);
     _serverDisconnectSub = _server.peerDisconnected.listen(_handlePeerLeft);
+    _serverSpeakingSub = _server.speakingPeersStream.listen((speakers) {
+      if (!isHosting || !isGroupCallActive) return;
+      speakingPeerIds
+        ..clear()
+        ..addAll(speakers);
+      _broadcastCallRoster();
+      notifyListeners();
+    });
 
     await refreshLocalIp();
     notifyListeners();
@@ -194,6 +276,19 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void resetMaxTestedDistance() {
+    maxTestedDistanceMeters = farthestPeerDistanceMeters ?? 0.0;
+    notifyListeners();
+  }
+
+  void _updateMaxTestedDistance() {
+    if (!isOnlineLink) return;
+    final farthest = farthestPeerDistanceMeters;
+    if (farthest != null && farthest > maxTestedDistanceMeters) {
+      maxTestedDistanceMeters = farthest;
+    }
+  }
+
   Future<void> updateDeviceName(String newName) async {
     final trimmed = newName.trim();
     if (trimmed.isEmpty) return;
@@ -215,13 +310,14 @@ class AppController extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
-  // CONNECTION: HOST & CLIENT (EITHER PHONE'S HOTSPOT)
+  // CONNECTION: HOST & CLIENT (EITHER PHONE'S HOTSPOT, 2 TO 6+ PHONES)
   // ---------------------------------------------------------------------------
 
   Future<void> startHosting() async {
     await _closeClientOnly();
     _reconnectTimer?.cancel();
     peers.clear();
+    _resetGroupCallMeta();
 
     try {
       hostPort = await _server.start(
@@ -276,6 +372,7 @@ class AppController extends ChangeNotifier {
     await _server.stop();
     await _closeClientOnly();
     _reconnectTimer?.cancel();
+    _resetGroupCallMeta();
 
     connectedHostEndpoint = '${parsed.ip}:${parsed.port}';
     lastHostInput = connectedHostEndpoint!;
@@ -379,16 +476,27 @@ class AppController extends ChangeNotifier {
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
     if (callPhase != CallPhase.idle) {
-      await endCall(notifyPeer: false);
+      await leaveCall(notifyPeer: false);
     }
     await _server.stop();
     await _closeClientOnly();
     await WifiBinder.unbindWifi();
     peers.clear();
+    peerGpsMap.clear();
+    _resetGroupCallMeta();
     connectionMode = ConnectionMode.idle;
     lastLatencyMs = null;
     statusNotice = 'Disconnected';
     notifyListeners();
+  }
+
+  void _resetGroupCallMeta() {
+    isGroupCallActive = false;
+    callStartedByPeerId = null;
+    callStartedByName = null;
+    callParticipantIds.clear();
+    mutedPeerIds.clear();
+    speakingPeerIds.clear();
   }
 
   Future<void> _closeClientOnly() async {
@@ -442,7 +550,7 @@ class AppController extends ChangeNotifier {
 
   void _sendAudioFrame(Uint8List wireFrame) {
     if (isHosting) {
-      _server.sendAudioFromHost(wireFrame, toPeerId: activeCallPeerId);
+      _server.pushHostAudioWireFrame(wireFrame);
     } else if (_clientChannel != null &&
         connectionMode == ConnectionMode.connected) {
       try {
@@ -457,11 +565,18 @@ class AppController extends ChangeNotifier {
   }
 
   void _handlePeerLeft(String peerId) {
+    final leftName = peers[peerId]?.name ?? 'A peer';
     peers.remove(peerId);
     peerGpsMap.remove(peerId);
-    if (activeCallPeerId == peerId && callPhase != CallPhase.idle) {
-      endCall(notifyPeer: false);
-      statusNotice = 'Call ended: peer disconnected from hotspot.';
+
+    if (isHosting) {
+      final wasInCall = callParticipantIds.remove(peerId);
+      mutedPeerIds.remove(peerId);
+      speakingPeerIds.remove(peerId);
+      if (wasInCall) {
+        _syncHostCallState(notice: '$leftName left the hotspot.');
+      }
+      _broadcastPeerList();
     }
     notifyListeners();
   }
@@ -476,9 +591,15 @@ class AppController extends ChangeNotifier {
         );
         final isNewPeer = !peers.containsKey(peer.peerId);
         peers[peer.peerId] = peer;
-        if (isHosting && isNewPeer) {
-          _sendHello(toPeerId: peer.peerId);
+        if (isHosting) {
+          if (isNewPeer) {
+            _sendHello(toPeerId: peer.peerId);
+          }
           _broadcastPeerList();
+          if (isGroupCallActive) {
+            // Immediately inform late-joining phones so they can tap Join Anytime.
+            _broadcastCallRoster(toPeerId: peer.peerId);
+          }
         }
         await _flushQueuedMessages();
         if (gpsSharingEnabled && localGps != null) {
@@ -493,14 +614,19 @@ class AppController extends ChangeNotifier {
 
       case PacketType.peerList:
         final list = (packet.payload['peers'] as List?) ?? const [];
+        final updated = <String, PeerInfo>{};
         for (final item in list) {
           if (item is Map<String, dynamic>) {
             final p = PeerInfo.fromJson(item);
             if (p.peerId != localPeerId && p.peerId.isNotEmpty) {
-              peers[p.peerId] = p;
+              updated[p.peerId] = p;
             }
           }
         }
+        peers
+          ..clear()
+          ..addAll(updated);
+        peerGpsMap.removeWhere((id, _) => !peers.containsKey(id));
         notifyListeners();
         break;
 
@@ -568,54 +694,113 @@ class AppController extends ChangeNotifier {
         break;
 
       case PacketType.callInvite:
-        if (callPhase != CallPhase.idle) {
-          _sendPacket(
-            type: PacketType.callDecline,
-            toPeerId: packet.fromPeerId,
-            payload: {'reason': 'busy'},
-          );
-          return;
-        }
-        activeCallPeerId = packet.fromPeerId;
-        activeCallPeerName = (packet.payload['callerName'] as String?) ??
+        final callerName = (packet.payload['callerName'] as String?) ??
             peers[packet.fromPeerId]?.name ??
             'Peer';
-        callErrorText = null;
-        callPhase = CallPhase.incomingRinging;
-        standbyDimMode = false;
-        await _voice.startRingtone();
+        isGroupCallActive = true;
+        callStartedByPeerId = packet.fromPeerId;
+        callStartedByName = callerName;
+        callParticipantIds.add(packet.fromPeerId);
+
+        if (isHosting) {
+          _server.setCallParticipants(callParticipantIds);
+          _broadcastCallRoster();
+        }
+
+        if (callPhase == CallPhase.idle) {
+          callErrorText = null;
+          callPhase = CallPhase.incomingRinging;
+          standbyDimMode = false;
+          await _voice.startRingtone();
+        }
         notifyListeners();
         break;
 
-      case PacketType.callAccept:
+      case PacketType.callJoin:
+        callParticipantIds.add(packet.fromPeerId);
+        isGroupCallActive = true;
+        if (isHosting) {
+          _syncHostCallState();
+        }
         if (callPhase == CallPhase.outgoingRinging &&
-            packet.fromPeerId == activeCallPeerId) {
+            callParticipantIds.length >= 2) {
           _ringTimeoutTimer?.cancel();
           callPhase = CallPhase.connecting;
           notifyListeners();
           await _activateVoiceEngine();
         }
+        notifyListeners();
+        break;
+
+      case PacketType.callLeave:
+        callParticipantIds.remove(packet.fromPeerId);
+        mutedPeerIds.remove(packet.fromPeerId);
+        speakingPeerIds.remove(packet.fromPeerId);
+        if (isHosting) {
+          _syncHostCallState();
+        }
+        notifyListeners();
         break;
 
       case PacketType.callDecline:
-        if (packet.fromPeerId == activeCallPeerId) {
-          statusNotice = 'Call declined by ${activeCallPeerName ?? 'peer'}';
-          await endCall(notifyPeer: false);
-        }
-        break;
-
-      case PacketType.callEnd:
-        if (packet.fromPeerId == activeCallPeerId) {
-          statusNotice = 'Call ended';
-          await endCall(notifyPeer: false);
+        // In a 3+ room, one peer declining doesn't cancel the call if other
+        // peers are still connected or already joined.
+        if (peers.length <= 1 && callPhase == CallPhase.outgoingRinging) {
+          statusNotice =
+              'Call declined by ${peers[packet.fromPeerId]?.name ?? 'peer'}';
+          await leaveCall(notifyPeer: true);
         }
         break;
 
       case PacketType.callMute:
-        if (packet.fromPeerId == activeCallPeerId) {
-          isPeerMuted = (packet.payload['muted'] as bool?) ?? false;
-          notifyListeners();
+        final isMuted = (packet.payload['muted'] as bool?) ?? false;
+        if (isMuted) {
+          mutedPeerIds.add(packet.fromPeerId);
+        } else {
+          mutedPeerIds.remove(packet.fromPeerId);
         }
+        if (isHosting) {
+          _broadcastCallRoster();
+        }
+        notifyListeners();
+        break;
+
+      case PacketType.callRoster:
+        final active = (packet.payload['active'] as bool?) ?? false;
+        final rawParticipants =
+            (packet.payload['participants'] as List?) ?? const [];
+        final rawMuted = (packet.payload['mutedPeers'] as List?) ?? const [];
+        final rawSpeaking =
+            (packet.payload['speakingPeers'] as List?) ?? const [];
+
+        isGroupCallActive = active;
+        callStartedByPeerId = packet.payload['startedBy'] as String?;
+        callStartedByName = packet.payload['startedByName'] as String?;
+
+        callParticipantIds
+          ..clear()
+          ..addAll(rawParticipants.whereType<String>());
+        mutedPeerIds
+          ..clear()
+          ..addAll(rawMuted.whereType<String>());
+        speakingPeerIds
+          ..clear()
+          ..addAll(rawSpeaking.whereType<String>());
+
+        if (!active) {
+          // Group call ended on Host (fewer than 2 participants remained).
+          if (callPhase != CallPhase.idle) {
+            await _teardownLocalCall();
+            statusNotice = 'Group call ended';
+          }
+        } else if (callPhase == CallPhase.outgoingRinging &&
+            callParticipantIds.length >= 2) {
+          _ringTimeoutTimer?.cancel();
+          callPhase = CallPhase.connecting;
+          notifyListeners();
+          await _activateVoiceEngine();
+        }
+        notifyListeners();
         break;
 
       case PacketType.gpsUpdate:
@@ -623,11 +808,66 @@ class AppController extends ChangeNotifier {
           final point = GpsPoint.fromJson(packet.payload);
           if (point.peerId.isNotEmpty) {
             peerGpsMap[point.peerId] = point;
+            _updateMaxTestedDistance();
             notifyListeners();
           }
         } catch (_) {}
         break;
     }
+  }
+
+  /// Host-only helper that keeps the N-1 mixer and all connected phones' call
+  /// roster in lockstep as peers join, leave, or disconnect.
+  void _syncHostCallState({String? notice}) {
+    if (!isHosting) return;
+
+    // If call is active with >= 2 people, keep mixer running.
+    // If only 1 person remains AND nobody is currently ringing outgoing, end the room call.
+    final keepAliveForRinging =
+        callPhase == CallPhase.outgoingRinging && callParticipantIds.length == 1;
+
+    if (callParticipantIds.length >= 2) {
+      isGroupCallActive = true;
+      _server.setCallParticipants(callParticipantIds);
+      if (callPhase == CallPhase.outgoingRinging &&
+          callParticipantIds.contains(localPeerId)) {
+        _ringTimeoutTimer?.cancel();
+        callPhase = CallPhase.connecting;
+        _activateVoiceEngine();
+      }
+      _broadcastCallRoster();
+    } else if (keepAliveForRinging) {
+      isGroupCallActive = true;
+      _server.setCallParticipants(callParticipantIds);
+      _broadcastCallRoster();
+    } else {
+      isGroupCallActive = false;
+      callParticipantIds.clear();
+      mutedPeerIds.clear();
+      speakingPeerIds.clear();
+      _server.setCallParticipants(const {});
+      _broadcastCallRoster();
+      if (callPhase != CallPhase.idle) {
+        _teardownLocalCall();
+        statusNotice = notice ?? 'Group call ended';
+      }
+    }
+  }
+
+  void _broadcastCallRoster({String toPeerId = 'all'}) {
+    if (!isHosting) return;
+    _sendPacket(
+      type: PacketType.callRoster,
+      toPeerId: toPeerId,
+      payload: {
+        'active': isGroupCallActive,
+        'startedBy': callStartedByPeerId,
+        'startedByName': callStartedByName,
+        'participants': callParticipantIds.toList(),
+        'mutedPeers': mutedPeerIds.toList(),
+        'speakingPeers': speakingPeerIds.toList(),
+      },
+    );
   }
 
   void _broadcastPeerList() {
@@ -715,14 +955,19 @@ class AppController extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
-  // LIVE PHONE CALL (DIRECT NATIVE PCM16 OVER LOCAL WEBSOCKET)
+  // 3+ GROUP PHONE CALL (DIRECT NATIVE PCM16 + HOST N-1 AUDIO MIXER)
   // ---------------------------------------------------------------------------
 
-  Future<void> startCall({PeerInfo? target}) async {
-    final peer = target ?? primaryPeer;
-    if (peer == null) {
-      statusNotice = 'Connect to a peer on the hotspot before calling.';
+  /// Starts a new group call (ringing all connected peers) OR joins an already-active call.
+  Future<void> startOrJoinGroupCall() async {
+    if (!isOnlineLink) {
+      statusNotice = 'Connect at least one peer on the hotspot before calling.';
       notifyListeners();
+      return;
+    }
+
+    if (isGroupCallActive && callParticipantIds.isNotEmpty) {
+      await joinActiveGroupCall();
       return;
     }
 
@@ -733,55 +978,73 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    activeCallPeerId = peer.peerId;
-    activeCallPeerName = peer.name;
+    isGroupCallActive = true;
+    callStartedByPeerId = localPeerId;
+    callStartedByName = deviceName;
+    callParticipantIds
+      ..clear()
+      ..add(localPeerId);
+    mutedPeerIds.clear();
+    speakingPeerIds.clear();
+
     callPhase = CallPhase.outgoingRinging;
     callDurationSeconds = 0;
     voiceStats = null;
     callErrorText = null;
     isLocalMuted = false;
-    isPeerMuted = false;
     currentTabIndex = 2;
     notifyListeners();
 
+    if (isHosting) {
+      _server.setCallParticipants(callParticipantIds);
+      _broadcastCallRoster();
+    }
+
     _sendPacket(
       type: PacketType.callInvite,
-      toPeerId: peer.peerId,
+      toPeerId: 'all',
       payload: {'callerName': deviceName},
     );
 
     _ringTimeoutTimer?.cancel();
     _ringTimeoutTimer = Timer(const Duration(seconds: 30), () {
       if (callPhase == CallPhase.outgoingRinging) {
-        statusNotice = 'No answer from ${peer.name}';
-        endCall(notifyPeer: true);
+        statusNotice = 'No one answered the group call';
+        leaveCall(notifyPeer: true);
       }
     });
   }
 
-  Future<void> acceptIncomingCall() async {
-    if (callPhase != CallPhase.incomingRinging || activeCallPeerId == null) {
-      return;
-    }
+  /// Joins an ongoing group call immediately (from Incoming Ring screen or Join banner).
+  Future<void> joinActiveGroupCall() async {
     await _voice.stopRingtone();
 
     final micGranted = await _ensureMicPermission();
     if (!micGranted) {
       statusNotice = 'Microphone permission denied.';
-      await declineIncomingCall();
+      if (callPhase == CallPhase.incomingRinging) {
+        await declineIncomingCall();
+      }
       return;
     }
 
     callPhase = CallPhase.connecting;
     voiceStats = null;
     callErrorText = null;
+    isLocalMuted = false;
+    callParticipantIds.add(localPeerId);
     currentTabIndex = 2;
     notifyListeners();
 
-    _sendPacket(
-      type: PacketType.callAccept,
-      toPeerId: activeCallPeerId!,
-    );
+    if (isHosting) {
+      _syncHostCallState();
+    } else {
+      _sendPacket(
+        type: PacketType.callJoin,
+        toPeerId: 'all',
+        payload: {'peerName': deviceName},
+      );
+    }
 
     await _activateVoiceEngine();
   }
@@ -796,45 +1059,61 @@ class AppController extends ChangeNotifier {
     } catch (e) {
       callErrorText = 'Audio error: $e';
       statusNotice = callErrorText;
-      await endCall(notifyPeer: true);
+      await leaveCall(notifyPeer: true);
     }
   }
 
   Future<void> declineIncomingCall() async {
-    final target = activeCallPeerId;
     await _voice.stopRingtone();
-    if (target != null) {
-      _sendPacket(type: PacketType.callDecline, toPeerId: target);
-    }
-    await endCall(notifyPeer: false);
+    callPhase = CallPhase.idle;
+    _sendPacket(type: PacketType.callDecline, toPeerId: 'all');
+    notifyListeners();
   }
 
-  Future<void> endCall({bool notifyPeer = true}) async {
+  /// Leaves the group call cleanly. If 2+ other phones remain in the call,
+  /// they keep talking uninterrupted!
+  Future<void> leaveCall({bool notifyPeer = true}) async {
+    callParticipantIds.remove(localPeerId);
+    mutedPeerIds.remove(localPeerId);
+    speakingPeerIds.remove(localPeerId);
+
+    if (notifyPeer) {
+      _sendPacket(type: PacketType.callLeave, toPeerId: 'all');
+    }
+
+    await _teardownLocalCall();
+
+    if (isHosting) {
+      _syncHostCallState();
+    }
+    notifyListeners();
+  }
+
+  Future<void> _teardownLocalCall() async {
     _ringTimeoutTimer?.cancel();
     _callDurationTimer?.cancel();
-    final target = activeCallPeerId;
-    if (notifyPeer && target != null) {
-      _sendPacket(type: PacketType.callEnd, toPeerId: target);
-    }
     await _voice.stopRingtone();
     await _voice.stopCallAudio();
     callPhase = CallPhase.idle;
-    activeCallPeerId = null;
-    activeCallPeerName = null;
     callDurationSeconds = 0;
     voiceStats = null;
     isLocalMuted = false;
-    isPeerMuted = false;
-    notifyListeners();
   }
 
   Future<void> toggleMute() async {
     isLocalMuted = !isLocalMuted;
     await _voice.setMuted(isLocalMuted);
-    if (activeCallPeerId != null) {
+    if (isLocalMuted) {
+      mutedPeerIds.add(localPeerId);
+    } else {
+      mutedPeerIds.remove(localPeerId);
+    }
+    if (isHosting) {
+      _broadcastCallRoster();
+    } else {
       _sendPacket(
         type: PacketType.callMute,
-        toPeerId: activeCallPeerId!,
+        toPeerId: 'all',
         payload: {'muted': isLocalMuted},
       );
     }
@@ -885,6 +1164,7 @@ class AppController extends ChangeNotifier {
       localPeerId: localPeerId,
       onPosition: (point) {
         localGps = point;
+        _updateMaxTestedDistance();
         final now = DateTime.now().millisecondsSinceEpoch;
         if (isOnlineLink && now - _lastGpsBroadcastMs >= 2000) {
           _lastGpsBroadcastMs = now;
@@ -930,6 +1210,7 @@ class AppController extends ChangeNotifier {
     _serverPacketSub?.cancel();
     _serverAudioSub?.cancel();
     _serverDisconnectSub?.cancel();
+    _serverSpeakingSub?.cancel();
     _clientSub?.cancel();
     _server.dispose();
     _voice.dispose();
